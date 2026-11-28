@@ -1,7 +1,704 @@
+---
+title: "Mini-Project 03"
+author: "Romay Garcia"
+format:
+  html:
+    code-fold: true
+    toc: true
+execute:
+  message: false
+  warning: false
+---
 
-  ---
-  title: "Mini-Project Placeholder"
-  ---
-  
-  This is a placeholder for STA9750 Mini-Project 3. Check back soon for more!
+## Setup
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(tidycensus)
+library(sf)
+library(httr2)
+library(gt)
+library(scales)
+
+options(tigris_use_cache = TRUE)
+```
+
+## Task 0: Census API Key
+
+The Census API key was installed once from the Console with
+`tidycensus::census_api_key("YOUR_KEY", install = TRUE)` and is stored in
+`.Renviron`, so it is not included in this file.
+
+## Task 1: CBSA Population Breakdown
+
+```{r}
+#| label: task1
+get_cbsa_acs <- function(pop_var = c(anc = "B04006_044"), year = 2025) {
+
+  # 1. Make sure the data folder exists
+  dir.create(file.path("data", "mp03"), showWarnings = FALSE, recursive = TRUE)
+
+  fname <- file.path("data", "mp03",
+                     paste0("cbsa_acs1_", year, "_", names(pop_var), ".shp"))
+
+  # 2. Only download if we don't already have a local copy
+  if (!file.exists(fname)) {
+    message("Downloading CBSA ACS-1 data for ", year, "...")
+
+    cbsa <- get_acs(
+      geography = "cbsa",
+      variables = c(pop = "B01003_001", pop_var),
+      year      = year,
+      survey    = "acs1",
+      output    = "wide",
+      geometry  = TRUE
+    )
+
+    write_sf(cbsa, fname)
+  }
+
+  # 3. Always read from the cached file
+  read_sf(fname)
+}
+
+cbsa_data <- get_cbsa_acs(pop_var = c(anc = "B04006_044"))
+```
+
+## Task 2: NYC Tract Population Breakdown
+
+```{r}
+#| label: task2
+get_nyc_tract_acs <- function(pop_var = c(anc = "B04006_044"), year = 2024) {
+
+  # 1. Make sure the data folder exists
+  dir.create(file.path("data", "mp03"), showWarnings = FALSE, recursive = TRUE)
+
+  fname <- file.path("data", "mp03",
+                     paste0("nyc_tracts_acs5_", year, "_", names(pop_var), ".shp"))
+
+  # 2. Only download if we don't already have a local copy
+  if (!file.exists(fname)) {
+    message("Downloading NYC tract ACS-5 data for ", year, "...")
+
+    tracts <- get_acs(
+      geography = "tract",
+      variables = c(pop = "B01003_001", pop_var),
+      state     = "NY",
+      county    = c("New York", "Kings", "Queens", "Bronx", "Richmond"),
+      year      = year,
+      survey    = "acs5",
+      output    = "wide",
+      geometry  = TRUE
+    )
+
+    write_sf(tracts, fname)
+  }
+
+  # 3. Always read from the cached file
+  read_sf(fname)
+}
+
+nyc_tracts <- get_nyc_tract_acs(pop_var = c(anc = "B04006_044"))
+```
+
+## Task 3: NYC Neighborhood Tabulation Areas
+
+```{r}
+#| label: task3
+load_nyc_nta <- function() {
+
+  nta_url <- "https://s-media.nyc.gov/agencies/dcp/assets/files/zip/data-tools/bytes/neighborhood-tabulation-areas/nynta2020_26d.zip"
+
+  # 1. Create data/mp03 if it doesn't exist
+  data_dir <- file.path("data", "mp03")
+  dir.create(data_dir, showWarnings = FALSE, recursive = TRUE)
+
+  zip_file  <- file.path(data_dir, "nyc_nta_2020.zip")
+  unzip_dir <- file.path(data_dir, "nyc_nta_2020")
+
+  # 2. Download only if we don't already have the zip
+  if (!file.exists(zip_file)) {
+    message("Downloading NYC NTA shapefile...")
+    options(timeout = 300)
+    download.file(nta_url, destfile = zip_file, mode = "wb")
+  }
+
+  # 3. Unzip only if we haven't already
+  if (!dir.exists(unzip_dir)) {
+    unzip(zip_file, exdir = unzip_dir)
+  }
+
+  # 4. Find the .shp file and read it
+  shp_file <- list.files(unzip_dir, pattern = "\\.shp$",
+                         recursive = TRUE, full.names = TRUE)[1]
+
+  nta <- read_sf(shp_file)
+
+  # 5. Keep only useful columns
+  nta <- nta |>
+    select(BoroName, NTA2020, NTAName, NTAType)
+
+  # 6. Return the sf object
+  nta
+}
+
+nyc_nta <- load_nyc_nta()
+
+# Match the tracts' coordinate system for later joins
+nyc_nta <- st_transform(nyc_nta, st_crs(nyc_tracts))
+```
+
+## Task 4: Aggregate Tract Data to the NTA Level
+
+```{r}
+#| label: task4
+# 1. Put both layers on the same projected coordinate system
+tracts_proj <- st_transform(nyc_tracts, 2263)
+nta_proj    <- st_transform(nyc_nta, 2263)
+
+# 2. Spatial join: assign each tract to the NTA it overlaps the most
+tracts_with_nta <- st_join(
+  tracts_proj,
+  nta_proj,
+  join    = st_intersects,
+  largest = TRUE
+)
+
+# 3. Drop geometry and summarize to the NTA level
+nta_summary <- tracts_with_nta |>
+  st_drop_geometry() |>
+  filter(!is.na(NTA2020)) |>
+  group_by(NTA2020) |>
+  summarize(
+    n_tracts = n(),
+    pop      = sum(popE, na.rm = TRUE),
+    pop_moe  = moe_sum(popM, popE),
+    anc      = sum(ancE, na.rm = TRUE),
+    anc_moe  = moe_sum(ancM, ancE),
+    .groups  = "drop"
+  )
+
+# 4. Reconnect the totals to the NTA shapes
+nta_data <- nyc_nta |>
+  left_join(nta_summary, by = "NTA2020") |>
+  mutate(
+    anc_pct = if_else(pop > 0, anc / pop * 100, NA_real_)
+  )
+```
+
+## Task 5: Download PLUTO
+
+```{r}
+#| label: task5
+load_nyc_pluto <- function(page_size = 25000, select_cols = NULL) {
+
+  data_dir <- file.path("data", "mp03")
+  page_dir <- file.path(data_dir, "pluto_pages")
+  dir.create(page_dir, showWarnings = FALSE, recursive = TRUE)
+  fname <- file.path(data_dir, "nyc_pluto.csv")
+
+  # 1. Use the cached copy if it exists
+  if (!file.exists(fname)) {
+
+    base_url <- "https://data.cityofnewyork.us/resource/64uk-42ks.csv"
+    offset   <- 0
+    page_num <- 1
+
+    # 2. Page through the data set
+    repeat {
+      page_file <- file.path(page_dir, sprintf("page_%03d.csv", page_num))
+
+      if (file.exists(page_file)) {
+        page <- read_csv(page_file, col_types = cols(.default = col_character()))
+      } else {
+        message("Downloading rows ", format(offset + 1, big.mark = ","), " to ",
+                format(offset + page_size, big.mark = ","), "...")
+
+        req <- request(base_url) |>
+          req_url_query(`$limit` = page_size, `$offset` = offset, `$order` = ":id") |>
+          req_timeout(300) |>
+          req_retry(max_tries = 5,
+                    retry_on_failure = TRUE,
+                    backoff = function(i) 10 * i)
+
+        if (!is.null(select_cols)) {
+          req <- req |> req_url_query(`$select` = paste(select_cols, collapse = ","))
+        }
+
+        resp <- req_perform(req)
+        page <- read_csv(I(resp_body_string(resp)),
+                         col_types = cols(.default = col_character()))
+
+        write_csv(page, page_file)
+        Sys.sleep(1)
+      }
+
+      if (nrow(page) == 0) break
+      if (nrow(page) < page_size) break
+
+      offset   <- offset + page_size
+      page_num <- page_num + 1
+    }
+
+    # 3. Combine all pages
+    page_files <- list.files(page_dir, pattern = "^page_\\d+\\.csv$", full.names = TRUE)
+    pluto <- page_files |>
+      lapply(read_csv, col_types = cols(.default = col_character())) |>
+      bind_rows()
+    message("Downloaded ", format(nrow(pluto), big.mark = ","), " rows total.")
+
+    # 4. Save as CSV
+    write_csv(pluto, fname)
+    unlink(page_dir, recursive = TRUE)
+  }
+
+  # Read only the columns needed for the analysis (much faster)
+  read_csv(fname,
+           col_select = c(bct2020, officearea, resarea, unitsres, comarea, bldgarea, numfloors),
+           col_types  = cols(bct2020 = col_character()),
+           show_col_types = FALSE)
+}
+
+nyc_pluto <- load_nyc_pluto()
+```
+
+## Task 6: Exploratory Data Analysis
+
+### Data Integration
+
+```{r}
+#| label: task6-setup
+# Cached wrapper for extra get_acs() calls
+get_acs_cached <- function(fname, ...) {
+  path <- file.path("data", "mp03", fname)
+  if (!file.exists(path)) {
+    write_csv(get_acs(...), path)
+  }
+  read_csv(path, col_types = cols(GEOID = col_character()))
+}
+
+# Convert PLUTO's bct2020 into a Census GEOID
+boro_fips <- c("1" = "061", "2" = "005", "3" = "047", "4" = "081", "5" = "085")
+
+pluto_lots <- nyc_pluto |>
+  filter(!is.na(bct2020)) |>
+  mutate(
+    GEOID = paste0("36", boro_fips[str_sub(bct2020, 1, 1)], str_sub(bct2020, 2, 7)),
+    across(c(officearea, resarea, unitsres, comarea, bldgarea, numfloors),
+           ~ replace_na(.x, 0))
+  )
+
+# Tract -> NTA lookup (from Task 4)
+tract_nta <- tracts_with_nta |>
+  st_drop_geometry() |>
+  select(GEOID, NTA2020, NTAName, BoroName)
+
+# One row per tract: Census population + PLUTO building totals + NTA
+tract_data <- nyc_tracts |>
+  st_drop_geometry() |>
+  select(GEOID, NAME, popE, ancE) |>
+  left_join(
+    pluto_lots |>
+      group_by(GEOID) |>
+      summarize(
+        office    = sum(officearea),
+        res_area  = sum(resarea),
+        units     = sum(unitsres),
+        com_area  = sum(comarea),
+        bldg_area = sum(bldgarea),
+        .groups = "drop"
+      ),
+    by = "GEOID"
+  ) |>
+  left_join(tract_nta, by = "GEOID")
+
+match_rate <- mean(!is.na(tract_data$units))
+```
+
+`r percent(match_rate, accuracy = 0.1)` of census tracts were matched to PLUTO tax lots,
+so the joined Census and PLUTO data cover nearly all of New York City.
+
+### Q1: Which census tract has the most office floor area?
+
+```{r}
+#| label: q1
+top_office <- tract_data |> slice_max(office, n = 1)
+```
+
+The tract with the most office space is `r top_office$NAME` (in `r top_office$NTAName`),
+with `r comma(top_office$office)` square feet of office floor area. This is consistent
+with Lower Manhattan's role as one of the city's two main business districts.
+
+### Q2: Which NTA has the most residential units?
+
+```{r}
+#| label: q2
+nta_units <- tract_data |>
+  group_by(NTAName, BoroName) |>
+  summarize(units = sum(units, na.rm = TRUE), .groups = "drop") |>
+  slice_max(units, n = 10)
+
+nta_units |>
+  gt() |>
+  tab_header(title = "NTAs with the Most Residential Units") |>
+  cols_label(NTAName = "Neighborhood", BoroName = "Borough", units = "Residential Units") |>
+  fmt_number(units, decimals = 0)
+```
+
+`r nta_units$NTAName[1]` has the most residential units, with
+`r comma(nta_units$units[1])`. Manhattan dominates the list: `r sum(nta_units$BoroName == "Manhattan")`
+of the top 10 neighborhoods are in Manhattan, led by the Upper East and Upper West Sides,
+where large apartment buildings pack many units onto each block.
+`r paste(nta_units$NTAName[nta_units$BoroName != "Manhattan"], collapse = ", ")` is the only
+neighborhood outside Manhattan to make the list.
+
+### Q3: Which tract has the highest population density?
+
+To focus on ordinary residential neighborhoods, I excluded tracts with fewer than 500
+residents or fewer than 100 housing units. Without this filter, the top results were
+tracts with very little housing but large group-quarters populations (such as jails,
+shelters, or dormitories), which produced impossible values like hundreds of people per
+housing unit.
+
+```{r}
+#| label: q3
+density <- tract_data |>
+  filter(popE >= 500, units >= 100, res_area > 0) |>
+  mutate(
+    pop_per_sqft = popE / res_area,
+    pop_per_unit = popE / units
+  )
+
+top_by_area <- density |> slice_max(pop_per_sqft, n = 5) |> select(NAME, NTAName, pop_per_sqft)
+top_by_unit <- density |> slice_max(pop_per_unit, n = 5) |> select(NAME, NTAName, pop_per_unit)
+
+top_by_area
+top_by_unit
+
+overlap <- length(intersect(top_by_area$NAME, top_by_unit$NAME))
+```
+
+By both measures, the densest tract is `r top_by_area$NAME[1]` in
+`r top_by_area$NTAName[1]`, and the two top-5 lists share `r overlap` of 5 tracts. The
+answer is therefore largely the same whether density is measured per square foot of
+residential space or per housing unit; tracts that crowd many people into limited space
+also tend to have large households.
+
+### Q4: Which 5 metro areas, other than NYC, have the largest share of Greek ancestry?
+
+```{r}
+#| label: q4
+top_greek_metros <- cbsa_data |>
+  st_drop_geometry() |>
+  filter(GEOID != "35620") |>
+  mutate(anc_pct = ancE / popE) |>
+  slice_max(anc_pct, n = 5) |>
+  select(NAME, popE, ancE, ancM, anc_pct)
+
+top_greek_metros |>
+  select(-ancM) |>
+  gt() |>
+  tab_header(title = "Metro Areas with the Largest Share of Greek Ancestry") |>
+  cols_label(NAME = "Metro Area", popE = "Total Population",
+             ancE = "Greek Ancestry", anc_pct = "Share") |>
+  fmt_number(c(popE, ancE), decimals = 0) |>
+  fmt_percent(anc_pct, decimals = 1)
+```
+
+Boston-Cambridge-Newton has the largest share of residents reporting Greek ancestry
+outside New York, at `r percent(top_greek_metros$anc_pct[1], accuracy = 0.1)`. Share and
+size tell different stories: Chicago has far more Greek residents in total than Boston,
+but a lower share because its overall population is so large. All five metros are known
+for long-established Greek communities. Because these are survey estimates, smaller
+metros are less precise; Bridgeport's estimate, for example, has a margin of error of
+about ±`r comma(top_greek_metros$ancM[top_greek_metros$NAME |> str_detect("Bridgeport")])`
+people, so its ranking relative to Chicago should be read with caution.
+
+### Q5: Distribution of ancestries in a large non-NYC metro
+
+I chose the Chicago metro area, which has one of the largest Greek-ancestry populations
+in the country. "Other groups" and "Unclassified or not reported" are excluded because
+they are catch-all categories rather than specific ancestries.
+
+```{r}
+#| label: q5
+chosen_cbsa <- "16980"   # Chicago
+
+anc_labels <- load_variables(2025, "acs1", cache = TRUE) |>
+  filter(str_starts(name, "B04006_"),
+         str_count(label, "!!") == 2) |>
+  mutate(ancestry = str_remove(label, ".*!!") |> str_remove(":$")) |>
+  select(variable = name, ancestry)
+
+city_anc <- get_acs_cached(
+  "cbsa_B04006_acs1_2025.csv",
+  geography = "cbsa", table = "B04006", year = 2025, survey = "acs1"
+) |>
+  filter(GEOID == chosen_cbsa) |>
+  inner_join(anc_labels, by = "variable") |>
+  filter(!ancestry %in% c("Other groups", "Unclassified or not reported")) |>
+  mutate(ancestry = fct_lump_n(ancestry, n = 12, w = estimate,
+                               other_level = "All other ancestries")) |>
+  group_by(ancestry) |>
+  summarize(estimate = sum(estimate), .groups = "drop")
+
+top3_chicago <- city_anc |>
+  filter(ancestry != "All other ancestries") |>
+  slice_max(estimate, n = 3)
+
+ggplot(city_anc, aes(x = estimate, y = fct_reorder(ancestry, estimate))) +
+  geom_col(fill = "steelblue") +
+  scale_x_continuous(labels = comma) +
+  labs(title = "Reported Ancestries in the Chicago Metro Area",
+       x = "People Reporting Ancestry", y = NULL,
+       caption = "Source: ACS 2025 1-year, Table B04006")
+```
+
+The largest specific ancestries in the Chicago metro area are
+`r paste(top3_chicago$ancestry, collapse = ", ")`, reflecting the large waves of European
+immigration that shaped the city in the 19th and early 20th centuries. People can report
+more than one ancestry, so the bars add up to more than the metro's total population.
+
+### Q6: Where do US residents of Greek ancestry live?
+
+```{r}
+#| label: q6
+us_anc <- get_acs_cached(
+  "us_anc_acs1_2025.csv",
+  geography = "us", variables = c(anc = "B04006_044"),
+  year = 2025, survey = "acs1"
+)
+
+us_total <- us_anc$estimate
+
+metro_shares <- cbsa_data |>
+  st_drop_geometry() |>
+  mutate(share_of_us = ancE / us_total) |>
+  arrange(desc(share_of_us))
+
+nyc_share  <- metro_shares |> filter(GEOID == "35620") |> pull(share_of_us)
+top5_other <- metro_shares |> filter(GEOID != "35620") |> slice_head(n = 5)
+```
+
+`r percent(nyc_share, accuracy = 0.1)` of all US residents of Greek ancestry live in the
+New York metro area. The next five largest metros together hold
+`r percent(sum(top5_other$share_of_us), accuracy = 0.1)`. New York alone holds about two-thirds as many Greek-Americans as the next five metros
+combined, but most Greek-Americans live outside these six metro areas.
+
+### Q7: Is the relationship between population and housing linear?
+
+```{r}
+#| label: q7
+tract_data |>
+  filter(popE > 0, units > 0) |>
+  ggplot(aes(x = units, y = popE)) +
+  geom_point(alpha = 0.3) +
+  geom_smooth(method = "lm", se = FALSE, color = "red") +
+  geom_smooth(se = FALSE, color = "blue") +
+  scale_x_continuous(labels = comma) +
+  scale_y_continuous(labels = comma) +
+  labs(title = "Tract Population vs. Residential Units",
+       subtitle = "Red = linear fit, Blue = smoothed trend",
+       x = "Residential Units (PLUTO)", y = "Population (ACS)")
+
+pop_units_cor <- cor(tract_data$popE, tract_data$units, use = "complete.obs")
+```
+
+The correlation between tract population and residential units is
+`r round(pop_units_cor, 2)`, a strong positive relationship. However, the relationship is
+not linear. Population rises steadily with housing units up to roughly 4,000–5,000 units,
+after which the smoothed trend (blue) flattens while the linear fit (red) keeps climbing.
+Tracts with the most units tend to be high-rise areas, such as much of Manhattan, where
+apartments are smaller and households have fewer people, so each additional unit adds
+fewer residents.
+
+### Q8: Which NTAs have the tallest buildings?
+
+To avoid rankings driven by a handful of buildings, only neighborhoods with at least 50
+buildings are included.
+
+```{r}
+#| label: q8
+nta_height <- pluto_lots |>
+  filter(numfloors > 0) |>
+  inner_join(tract_nta, by = "GEOID") |>
+  group_by(NTAName, BoroName) |>
+  summarize(
+    avg_floors = mean(numfloors),
+    max_floors = max(numfloors),
+    buildings  = n(),
+    .groups = "drop"
+  ) |>
+  filter(buildings >= 50) |>
+  slice_max(avg_floors, n = 10)
+
+nta_height |>
+  gt() |>
+  tab_header(title = "NTAs with the Tallest Buildings (Average Floors)") |>
+  cols_label(NTAName = "Neighborhood", BoroName = "Borough",
+             avg_floors = "Avg. Floors", max_floors = "Tallest", buildings = "Buildings") |>
+  fmt_number(avg_floors, decimals = 1) |>
+  fmt_number(buildings, decimals = 0)
+```
+`r nta_height$NTAName[1]` has the tallest buildings on average, at
+`r round(nta_height$avg_floors[1], 1)` floors. All 10 of the top neighborhoods are in
+Manhattan, led by the Financial District and Midtown, the city's two main office
+districts, where the tallest buildings exceed 100 floors.
+
+### Q9: How does population density vary across NYC?
+
+```{r}
+#| label: q9
+nta_data |>
+  st_transform(2263) |>
+  mutate(
+    sq_mi   = as.numeric(st_area(geometry)) / 27878400,
+    density = if_else(pop > 0, pop / sq_mi, NA_real_)
+  ) |>
+  ggplot() +
+  geom_sf(aes(fill = density), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(labels = comma, trans = "sqrt", na.value = "grey85",
+                       name = "People per\nsq. mile") +
+  labs(title = "Population Density by NYC Neighborhood",
+       caption = "Source: ACS 2020–2024 5-year; NYC DCP 2020 NTAs") +
+  theme_void()
+```
+
+Population density is highest in Manhattan, especially on the Upper East and Upper West
+Sides and in Upper Manhattan, and in the parts of the Bronx and Brooklyn closest to
+Manhattan. Density falls off toward the edges of the city: Staten Island and eastern
+Queens are far less dense. Grey areas are parks, airports, and cemeteries with little or
+no residential population.
+
+### Q10: How many New Yorkers live in primarily commercial areas?
+
+```{r}
+#| label: q10
+commercial_tracts <- tract_data |>
+  filter(bldg_area > 0) |>
+  mutate(com_share = com_area / bldg_area) |>
+  filter(com_share > 0.5)
+
+pop_commercial <- sum(commercial_tracts$popE, na.rm = TRUE)
+pct_commercial <- pop_commercial / sum(tract_data$popE, na.rm = TRUE)
+```
+
+Defining "primarily commercial" as tracts where more than half of building floor area
+is commercial, `r comma(pop_commercial)` New Yorkers (`r percent(pct_commercial, accuracy = 0.1)`
+of the city) live in such areas, across `r nrow(commercial_tracts)` tracts. A different
+threshold would change this number, but under this definition the large majority of New
+Yorkers live in areas where housing, not commerce, is the main use of building space.
+
+## Task 7: Report
+
+## Greek-Americans: From Ellis Island to Astoria and Beyond
+
+Greek-American communities have played an important role in shaping the cultural and
+geographic landscape of the United States. Although New York remains one of the most
+significant centers of Greek-American life, Greek-American communities can be found
+throughout the country, particularly in metropolitan areas such as Boston, Chicago,
+Bridgeport, Tampa, and Cleveland. Their geographic distribution reflects more than a
+century of immigration, economic opportunity, cultural preservation, and migration
+within the United States.
+
+### Immigration and Settlement
+
+Greek immigration to the United States grew rapidly in the late 19th and early 20th
+centuries. Immigration and Naturalization Service data show that approximately 421,000
+Greeks immigrated to the United States between 1890 and 1921.[^1] Many left Greece because
+of economic hardship, agricultural instability, and political uncertainty. Once in
+America, many worked as hired labor on railroads and in mines, while others settled in
+cities with established immigrant networks, especially New York, Chicago, and the
+communities surrounding Boston.[^2]
+
+New York City, and Astoria, Queens in particular, became central to Greek settlement.
+Greek immigrants established communities throughout the city during the early 20th
+century, and Astoria eventually became one of the most recognizable centers of
+Greek-American culture. Churches, restaurants, bakeries, cultural organizations, and
+Greek-language schools helped preserve traditions while creating opportunities for later
+generations. The Immigration and Nationality Act of 1965 brought another wave of Greek
+immigration that further strengthened the community. Over time, Greek-American residents
+spread beyond Astoria into other neighborhoods in Queens and Brooklyn, as well as the
+surrounding suburbs.
+
+### Where Greek-Americans Live Today
+
+The geographic distribution of Greek-Americans shows that their presence extends well
+beyond New York. According to my analysis of the 2025 American Community Survey,
+`r percent(nyc_share, accuracy = 0.1)` of all U.S. residents reporting Greek ancestry
+live in the New York metropolitan area. The next five largest metropolitan areas together
+account for `r percent(sum(top5_other$share_of_us), accuracy = 0.1)`. New York remains
+the single most important center of Greek-American life, but the community's reach is
+national.
+
+Looking instead at each metropolitan area's own population, Boston-Cambridge-Newton has
+the highest share of residents reporting Greek ancestry outside of New York, at
+approximately 1.0%. Bridgeport-Stamford-Danbury and Chicago each follow at approximately
+0.8%, and Tampa-St. Petersburg-Clearwater and Cleveland each at approximately 0.7%.
+These results show that Greek-American communities have established meaningful
+populations in several regions of the country, not only in the Northeast.
+
+### Mapping the Community Within New York City
+
+The population density map in Q9 shows how residents are distributed across the five
+boroughs. The map below narrows the focus to Greek ancestry, showing the share of each
+neighborhood's residents who report Greek ancestry.
+
+```{r}
+#| label: greek-map
+nta_data |>
+  ggplot() +
+  geom_sf(aes(fill = anc_pct), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(na.value = "grey85", name = "% Greek\nancestry") +
+  labs(title = "Share of Residents Reporting Greek Ancestry by NYC Neighborhood",
+       caption = "Source: ACS 2020–2024 5-year; NYC DCP 2020 NTAs") +
+  theme_void()
+
+top_greek_ntas <- nta_data |>
+  st_drop_geometry() |>
+  filter(pop >= 1000) |>
+  slice_max(anc_pct, n = 5) |>
+  select(NTAName, BoroName, anc, anc_pct)
+
+top_greek_ntas |>
+  gt() |>
+  tab_header(title = "NYC Neighborhoods with the Highest Share of Greek Ancestry") |>
+  cols_label(NTAName = "Neighborhood", BoroName = "Borough",
+             anc = "Greek Ancestry", anc_pct = "Share (%)") |>
+  fmt_number(anc, decimals = 0) |>
+  fmt_number(anc_pct, decimals = 1)
+```
+
+The neighborhood with the highest share of residents reporting Greek ancestry is
+`r top_greek_ntas$NTAName[1]` in `r top_greek_ntas$BoroName[1]`, where
+`r round(top_greek_ntas$anc_pct[1], 1)`% of residents report Greek ancestry. The map and
+table show where Greek-American life in the city remains most concentrated today.
+
+### Conclusion
+
+The story of Greek-Americans is one of immigration, adaptation, and cultural
+preservation. What began as immigrant communities seeking economic opportunity grew into
+a nationwide population with deep historical roots. New York remains a major center of
+Greek-American identity and culture, and the community's presence across the country
+shows how immigrant populations can preserve their traditions and heritage while
+becoming an integral part of the broader American experience.
+
+This matches the history described above: Astoria remains the heart of Greek New York,
+while the rest of the top five (Whitestone-Beechhurst, Auburndale, Bayside, and
+Douglaston-Little Neck) are all in northeastern Queens, reflecting the community's
+movement outward from Astoria into more suburban neighborhoods.
+
+::: {.callout-note}
+## AI Usage Statement
+
+I used Claude (Anthropic) as a coding and writing assistant for this project. It helped
+me write and debug the R code for data acquisition (Census API, NYC NTA shapefile, and
+paginated PLUTO downloads), the spatial join, and the exploratory analysis, and it helped
+edit the report for clarity. I chose the population of interest, ran and checked all
+code, reviewed the results, and wrote the original report draft.
+:::
+
+[^1]: Greek-American Immigrants Archive, CUNY. <https://grimmigrants.commons.gc.cuny.edu/>
+[^2]: Ministry of Foreign Affairs of Greece, "Cultural Relations and Greek Community." <https://www.mfa.gr/usa/en/greece/greece-and-the-usa/cultural-relations-and-greek-community.html?page=2>
   

@@ -1,23 +1,23 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
-    <loc>https://github.com/romaygarcia3885-svg/STA9750-2026-FALL.git/index.html</loc>
-    <lastmod>2026-10-06T00:14:05.279Z</lastmod>
-  </url>
-  <url>
     <loc>https://github.com/romaygarcia3885-svg/STA9750-2026-FALL.git/mp01.html</loc>
     <lastmod>2026-10-17T03:17:04.489Z</lastmod>
   </url>
   <url>
-    <loc>https://github.com/romaygarcia3885-svg/STA9750-2026-FALL.git/mp02.html</loc>
-    <lastmod>2026-11-07T04:43:48.920Z</lastmod>
+    <loc>https://github.com/romaygarcia3885-svg/STA9750-2026-FALL.git/mp03.html</loc>
+    <lastmod>2026-11-28T04:27:41.714Z</lastmod>
   </url>
   <url>
-    <loc>https://github.com/romaygarcia3885-svg/STA9750-2026-FALL.git/mp03.html</loc>
-    <lastmod>2026-09-20T16:19:03.785Z</lastmod>
+    <loc>https://github.com/romaygarcia3885-svg/STA9750-2026-FALL.git/index.html</loc>
+    <lastmod>2026-10-06T00:14:05.279Z</lastmod>
   </url>
   <url>
     <loc>https://github.com/romaygarcia3885-svg/STA9750-2026-FALL.git/mp04.html</loc>
     <lastmod>2026-09-20T16:19:05.292Z</lastmod>
+  </url>
+  <url>
+    <loc>https://github.com/romaygarcia3885-svg/STA9750-2026-FALL.git/mp02.html</loc>
+    <lastmod>2026-11-07T04:43:48.920Z</lastmod>
   </url>
 </urlset>
